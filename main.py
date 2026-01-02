@@ -1,247 +1,298 @@
 #!/usr/bin/env python3
 """
 PDF Converter GUI - Convert HTML to PDF using wkhtmltopdf
-Uses GTK3 for the graphical interface.
+Uses PySide6 (Qt) for the graphical interface - cross-platform compatible.
 """
 
-import gi
-
-gi.require_version("Gtk", "3.0")
 import subprocess
+import sys
 from pathlib import Path
 
-from gi.repository import GLib, Gtk
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 
-class PDFConverterWindow(Gtk.Window):
+class ConversionThread(QThread):
+    """Worker thread for PDF conversion to keep UI responsive."""
+
+    finished = Signal(bool, str)  # success, message
+
+    def __init__(
+        self,
+        html_file,
+        output_file,
+        width,
+        height,
+        m_top,
+        m_right,
+        m_bottom,
+        m_left,
+        use_pdfcrop,
+    ):
+        super().__init__()
+        self.html_file = html_file
+        self.output_file = output_file
+        self.width = width
+        self.height = height
+        self.m_top = m_top
+        self.m_right = m_right
+        self.m_bottom = m_bottom
+        self.m_left = m_left
+        self.use_pdfcrop = use_pdfcrop
+
+    def run(self):
+        try:
+            if self.use_pdfcrop:
+                temp_output = Path(self.output_file).parent / "output_temp.pdf"
+
+                cmd = [
+                    "wkhtmltopdf",
+                    "--page-width",
+                    f"{self.width}mm",
+                    "--page-height",
+                    f"{self.height}mm",
+                    "--margin-top",
+                    f"{self.m_top}mm",
+                    "--margin-right",
+                    f"{self.m_right}mm",
+                    "--margin-bottom",
+                    f"{self.m_bottom}mm",
+                    "--margin-left",
+                    f"{self.m_left}mm",
+                    self.html_file,
+                    str(temp_output),
+                ]
+
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                if result.returncode != 0:
+                    self.finished.emit(False, f"wkhtmltopdf failed: {result.stderr}")
+                    return
+
+                crop_cmd = [
+                    "pdfcrop",
+                    "--margins",
+                    "0 0 0 0",
+                    str(temp_output),
+                    self.output_file,
+                ]
+
+                result = subprocess.run(crop_cmd, capture_output=True, text=True)
+                if result.returncode != 0:
+                    self.finished.emit(False, f"pdfcrop failed: {result.stderr}")
+                    return
+
+                if temp_output.exists():
+                    temp_output.unlink()
+            else:
+                cmd = [
+                    "wkhtmltopdf",
+                    "--page-width",
+                    f"{self.width}mm",
+                    "--page-height",
+                    f"{self.height}mm",
+                    "--margin-top",
+                    f"{self.m_top}mm",
+                    "--margin-right",
+                    f"{self.m_right}mm",
+                    "--margin-bottom",
+                    f"{self.m_bottom}mm",
+                    "--margin-left",
+                    f"{self.m_left}mm",
+                    self.html_file,
+                    self.output_file,
+                ]
+
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                if result.returncode != 0:
+                    self.finished.emit(False, f"wkhtmltopdf failed: {result.stderr}")
+                    return
+
+            self.finished.emit(True, f"PDF created successfully:\n{self.output_file}")
+
+        except FileNotFoundError:
+            self.finished.emit(
+                False,
+                "wkhtmltopdf or pdfcrop not found. Please install them first.",
+            )
+        except Exception as e:
+            self.finished.emit(False, str(e))
+
+
+class PDFConverterWindow(QMainWindow):
     def __init__(self):
-        super().__init__(title="HTML to PDF Converter")
-        self.set_default_size(520, 420)
-        self.set_border_width(10)
-
-        # Set working directory
+        super().__init__()
+        self.setWindowTitle("HTML to PDF Converter")
+        self.setMinimumSize(520, 420)
         self.working_dir = Path(__file__).parent
+        self.conversion_thread = None
 
-        # Main vertical box
-        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self.add(main_box)
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setSpacing(10)
 
         # HTML File Selection
-        file_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
-        main_box.pack_start(file_box, False, False, 0)
-
-        file_label = Gtk.Label(label="HTML File:")
-        file_label.set_xalign(0)
-        file_label.set_size_request(80, -1)
-        file_box.pack_start(file_label, False, False, 0)
-
-        self.html_entry = Gtk.Entry()
-        self.html_entry.set_hexpand(True)
-        file_box.pack_start(self.html_entry, True, True, 0)
-
-        browse_btn = Gtk.Button(label="Browse...")
-        browse_btn.connect("clicked", self.on_browse_clicked)
-        file_box.pack_start(browse_btn, False, False, 0)
+        file_layout = QHBoxLayout()
+        file_label = QLabel("HTML File:")
+        file_label.setFixedWidth(80)
+        self.html_entry = QLineEdit()
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(self.on_browse_clicked)
+        file_layout.addWidget(file_label)
+        file_layout.addWidget(self.html_entry)
+        file_layout.addWidget(browse_btn)
+        main_layout.addLayout(file_layout)
 
         # Output PDF name
-        output_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
-        main_box.pack_start(output_box, False, False, 0)
-
-        output_label = Gtk.Label(label="Output PDF:")
-        output_label.set_xalign(0)
-        output_label.set_size_request(80, -1)
-        output_box.pack_start(output_label, False, False, 0)
-
-        self.output_entry = Gtk.Entry()
-        self.output_entry.set_hexpand(True)
-        output_box.pack_start(self.output_entry, True, True, 0)
-
-        # Separator
-        main_box.pack_start(Gtk.Separator(), False, False, 5)
+        output_layout = QHBoxLayout()
+        output_label = QLabel("Output PDF:")
+        output_label.setFixedWidth(80)
+        self.output_entry = QLineEdit()
+        output_layout.addWidget(output_label)
+        output_layout.addWidget(self.output_entry)
+        main_layout.addLayout(output_layout)
 
         # Page Dimensions Frame
-        dim_frame = Gtk.Frame(label="Page Dimensions")
-        main_box.pack_start(dim_frame, False, False, 0)
+        dim_group = QGroupBox("Page Dimensions")
+        dim_grid = QGridLayout()
+        dim_grid.setSpacing(10)
 
-        dim_grid = Gtk.Grid()
-        dim_grid.set_column_spacing(10)
-        dim_grid.set_row_spacing(5)
-        dim_grid.set_margin_start(10)
-        dim_grid.set_margin_end(10)
-        dim_grid.set_margin_top(10)
-        dim_grid.set_margin_bottom(10)
-        dim_frame.add(dim_grid)
+        dim_grid.addWidget(QLabel("Width:"), 0, 0)
+        self.width_entry = QLineEdit("148")
+        self.width_entry.setMaximumWidth(80)
+        dim_grid.addWidget(self.width_entry, 0, 1)
+        dim_grid.addWidget(QLabel("mm"), 0, 2)
 
-        dim_grid.attach(Gtk.Label(label="Width:"), 0, 0, 1, 1)
-        self.width_entry = Gtk.Entry()
-        self.width_entry.set_text("148")
-        self.width_entry.set_width_chars(8)
-        dim_grid.attach(self.width_entry, 1, 0, 1, 1)
-        dim_grid.attach(Gtk.Label(label="mm"), 2, 0, 1, 1)
+        dim_grid.addWidget(QLabel("Height:"), 0, 3)
+        self.height_entry = QLineEdit("420")
+        self.height_entry.setMaximumWidth(80)
+        dim_grid.addWidget(self.height_entry, 0, 4)
+        dim_grid.addWidget(QLabel("mm"), 0, 5)
 
-        dim_grid.attach(Gtk.Label(label="Height:"), 3, 0, 1, 1)
-        self.height_entry = Gtk.Entry()
-        self.height_entry.set_text("420")
-        self.height_entry.set_width_chars(8)
-        dim_grid.attach(self.height_entry, 4, 0, 1, 1)
-        dim_grid.attach(Gtk.Label(label="mm"), 5, 0, 1, 1)
+        dim_group.setLayout(dim_grid)
+        main_layout.addWidget(dim_group)
 
         # Margins Frame
-        margin_frame = Gtk.Frame(label="Margins")
-        main_box.pack_start(margin_frame, False, False, 0)
+        margin_group = QGroupBox("Margins")
+        margin_grid = QGridLayout()
+        margin_grid.setSpacing(10)
 
-        margin_grid = Gtk.Grid()
-        margin_grid.set_column_spacing(10)
-        margin_grid.set_row_spacing(5)
-        margin_grid.set_margin_start(10)
-        margin_grid.set_margin_end(10)
-        margin_grid.set_margin_top(10)
-        margin_grid.set_margin_bottom(10)
-        margin_frame.add(margin_grid)
+        margin_grid.addWidget(QLabel("Top:"), 0, 0)
+        self.margin_top = QLineEdit("0")
+        self.margin_top.setMaximumWidth(60)
+        margin_grid.addWidget(self.margin_top, 0, 1)
+        margin_grid.addWidget(QLabel("mm"), 0, 2)
 
-        # Top and Bottom
-        margin_grid.attach(Gtk.Label(label="Top:"), 0, 0, 1, 1)
-        self.margin_top = Gtk.Entry()
-        self.margin_top.set_text("0")
-        self.margin_top.set_width_chars(6)
-        margin_grid.attach(self.margin_top, 1, 0, 1, 1)
-        margin_grid.attach(Gtk.Label(label="mm"), 2, 0, 1, 1)
+        margin_grid.addWidget(QLabel("Bottom:"), 0, 3)
+        self.margin_bottom = QLineEdit("0")
+        self.margin_bottom.setMaximumWidth(60)
+        margin_grid.addWidget(self.margin_bottom, 0, 4)
+        margin_grid.addWidget(QLabel("mm"), 0, 5)
 
-        margin_grid.attach(Gtk.Label(label="Bottom:"), 3, 0, 1, 1)
-        self.margin_bottom = Gtk.Entry()
-        self.margin_bottom.set_text("0")
-        self.margin_bottom.set_width_chars(6)
-        margin_grid.attach(self.margin_bottom, 4, 0, 1, 1)
-        margin_grid.attach(Gtk.Label(label="mm"), 5, 0, 1, 1)
+        margin_grid.addWidget(QLabel("Left:"), 1, 0)
+        self.margin_left = QLineEdit("0")
+        self.margin_left.setMaximumWidth(60)
+        margin_grid.addWidget(self.margin_left, 1, 1)
+        margin_grid.addWidget(QLabel("mm"), 1, 2)
 
-        # Left and Right
-        margin_grid.attach(Gtk.Label(label="Left:"), 0, 1, 1, 1)
-        self.margin_left = Gtk.Entry()
-        self.margin_left.set_text("0")
-        self.margin_left.set_width_chars(6)
-        margin_grid.attach(self.margin_left, 1, 1, 1, 1)
-        margin_grid.attach(Gtk.Label(label="mm"), 2, 1, 1, 1)
+        margin_grid.addWidget(QLabel("Right:"), 1, 3)
+        self.margin_right = QLineEdit("0")
+        self.margin_right.setMaximumWidth(60)
+        margin_grid.addWidget(self.margin_right, 1, 4)
+        margin_grid.addWidget(QLabel("mm"), 1, 5)
 
-        margin_grid.attach(Gtk.Label(label="Right:"), 3, 1, 1, 1)
-        self.margin_right = Gtk.Entry()
-        self.margin_right.set_text("0")
-        self.margin_right.set_width_chars(6)
-        margin_grid.attach(self.margin_right, 4, 1, 1, 1)
-        margin_grid.attach(Gtk.Label(label="mm"), 5, 1, 1, 1)
+        margin_group.setLayout(margin_grid)
+        main_layout.addWidget(margin_group)
 
         # Options Frame
-        options_frame = Gtk.Frame(label="Options")
-        main_box.pack_start(options_frame, False, False, 0)
-
-        options_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-        options_box.set_margin_start(10)
-        options_box.set_margin_end(10)
-        options_box.set_margin_top(10)
-        options_box.set_margin_bottom(10)
-        options_frame.add(options_box)
-
-        self.pdfcrop_check = Gtk.CheckButton(
-            label="Use pdfcrop (removes extra whitespace)"
-        )
-        self.pdfcrop_check.set_active(True)
-        options_box.pack_start(self.pdfcrop_check, False, False, 0)
+        options_group = QGroupBox("Options")
+        options_layout = QVBoxLayout()
+        self.pdfcrop_check = QCheckBox("Use pdfcrop (removes extra whitespace)")
+        self.pdfcrop_check.setChecked(True)
+        options_layout.addWidget(self.pdfcrop_check)
+        options_group.setLayout(options_layout)
+        main_layout.addWidget(options_group)
 
         # Status label
-        self.status_label = Gtk.Label(label="Ready")
-        self.status_label.set_xalign(0)
-        main_box.pack_start(self.status_label, False, False, 5)
+        self.status_label = QLabel("Ready")
+        main_layout.addWidget(self.status_label)
 
         # Progress bar
-        self.progress_bar = Gtk.ProgressBar()
-        self.progress_bar.set_no_show_all(True)
-        main_box.pack_start(self.progress_bar, False, False, 0)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)  # Indeterminate
+        self.progress_bar.hide()
+        main_layout.addWidget(self.progress_bar)
 
         # Button box
-        button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        button_box.set_halign(Gtk.Align.CENTER)
-        main_box.pack_start(button_box, False, False, 10)
+        button_layout = QHBoxLayout()
+        button_layout.setAlignment(Qt.AlignCenter)
 
-        self.convert_btn = Gtk.Button(label="Convert to PDF")
-        self.convert_btn.connect("clicked", self.on_convert_clicked)
-        self.convert_btn.get_style_context().add_class("suggested-action")
-        button_box.pack_start(self.convert_btn, False, False, 0)
+        self.convert_btn = QPushButton("Convert to PDF")
+        self.convert_btn.clicked.connect(self.on_convert_clicked)
+        button_layout.addWidget(self.convert_btn)
 
-        open_folder_btn = Gtk.Button(label="Open Output Folder")
-        open_folder_btn.connect("clicked", self.on_open_folder_clicked)
-        button_box.pack_start(open_folder_btn, False, False, 0)
+        open_folder_btn = QPushButton("Open Output Folder")
+        open_folder_btn.clicked.connect(self.on_open_folder_clicked)
+        button_layout.addWidget(open_folder_btn)
 
-    def on_browse_clicked(self, button):
-        dialog = Gtk.FileChooserDialog(
-            title="Select HTML File", parent=self, action=Gtk.FileChooserAction.OPEN
+        main_layout.addLayout(button_layout)
+        main_layout.addStretch()
+
+    def on_browse_clicked(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select HTML File",
+            str(self.working_dir),
+            "HTML files (*.html *.htm);;All files (*)",
         )
-        dialog.add_buttons(
-            Gtk.STOCK_CANCEL,
-            Gtk.ResponseType.CANCEL,
-            Gtk.STOCK_OPEN,
-            Gtk.ResponseType.OK,
-        )
+        if file_path:
+            self.html_entry.setText(file_path)
+            base_name = Path(file_path).stem
+            output_dir = Path(file_path).parent
+            self.output_entry.setText(str(output_dir / f"{base_name}.pdf"))
 
-        # Add filters
-        html_filter = Gtk.FileFilter()
-        html_filter.set_name("HTML files")
-        html_filter.add_pattern("*.html")
-        html_filter.add_pattern("*.htm")
-        dialog.add_filter(html_filter)
-
-        all_filter = Gtk.FileFilter()
-        all_filter.set_name("All files")
-        all_filter.add_pattern("*")
-        dialog.add_filter(all_filter)
-
-        dialog.set_current_folder(str(self.working_dir))
-
-        response = dialog.run()
-        if response == Gtk.ResponseType.OK:
-            filename = dialog.get_filename()
-            self.html_entry.set_text(filename)
-            # Auto-set output PDF name
-            base_name = Path(filename).stem
-            output_dir = Path(filename).parent
-            self.output_entry.set_text(str(output_dir / f"{base_name}.pdf"))
-
-        dialog.destroy()
-
-    def on_open_folder_clicked(self, button):
-        output = self.output_entry.get_text()
+    def on_open_folder_clicked(self):
+        output = self.output_entry.text()
         if output:
             folder = Path(output).parent
             if folder.exists():
-                subprocess.run(["xdg-open", str(folder)])
+                self._open_folder(folder)
         else:
-            subprocess.run(["xdg-open", str(self.working_dir)])
+            self._open_folder(self.working_dir)
+
+    def _open_folder(self, folder):
+        if sys.platform == "win32":
+            subprocess.run(["explorer", str(folder)])
+        elif sys.platform == "darwin":
+            subprocess.run(["open", str(folder)])
+        else:
+            subprocess.run(["xdg-open", str(folder)])
 
     def show_error(self, title, message):
-        dialog = Gtk.MessageDialog(
-            parent=self,
-            flags=0,
-            message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.OK,
-            text=title,
-        )
-        dialog.format_secondary_text(message)
-        dialog.run()
-        dialog.destroy()
+        QMessageBox.critical(self, title, message)
 
     def show_info(self, title, message):
-        dialog = Gtk.MessageDialog(
-            parent=self,
-            flags=0,
-            message_type=Gtk.MessageType.INFO,
-            buttons=Gtk.ButtonsType.OK,
-            text=title,
-        )
-        dialog.format_secondary_text(message)
-        dialog.run()
-        dialog.destroy()
+        QMessageBox.information(self, title, message)
 
-    def on_convert_clicked(self, button):
-        html_file = self.html_entry.get_text()
-        output_file = self.output_entry.get_text()
+    def on_convert_clicked(self):
+        html_file = self.html_entry.text()
+        output_file = self.output_entry.text()
 
         if not html_file:
             self.show_error("Error", "Please select an HTML file.")
@@ -255,28 +306,24 @@ class PDFConverterWindow(Gtk.Window):
             self.show_error("Error", f"HTML file not found: {html_file}")
             return
 
-        # Validate numeric inputs
         try:
-            width = float(self.width_entry.get_text())
-            height = float(self.height_entry.get_text())
-            m_top = float(self.margin_top.get_text())
-            m_right = float(self.margin_right.get_text())
-            m_bottom = float(self.margin_bottom.get_text())
-            m_left = float(self.margin_left.get_text())
+            width = float(self.width_entry.text())
+            height = float(self.height_entry.text())
+            m_top = float(self.margin_top.text())
+            m_right = float(self.margin_right.text())
+            m_bottom = float(self.margin_bottom.text())
+            m_left = float(self.margin_left.text())
         except ValueError:
             self.show_error(
                 "Error", "Please enter valid numeric values for dimensions and margins."
             )
             return
 
-        self.status_label.set_text("Converting...")
-        self.convert_btn.set_sensitive(False)
+        self.status_label.setText("Converting...")
+        self.convert_btn.setEnabled(False)
         self.progress_bar.show()
-        self.progress_bar.pulse()
 
-        # Use GLib.idle_add to run conversion in a way that doesn't freeze UI
-        GLib.idle_add(
-            self.do_conversion,
+        self.conversion_thread = ConversionThread(
             html_file,
             output_file,
             width,
@@ -285,104 +332,30 @@ class PDFConverterWindow(Gtk.Window):
             m_right,
             m_bottom,
             m_left,
+            self.pdfcrop_check.isChecked(),
         )
+        self.conversion_thread.finished.connect(self.on_conversion_finished)
+        self.conversion_thread.start()
 
-    def do_conversion(
-        self, html_file, output_file, width, height, m_top, m_right, m_bottom, m_left
-    ):
-        try:
-            use_pdfcrop = self.pdfcrop_check.get_active()
+    def on_conversion_finished(self, success, message):
+        self.convert_btn.setEnabled(True)
+        self.progress_bar.hide()
 
-            if use_pdfcrop:
-                # Use temporary output, then pdfcrop
-                temp_output = Path(output_file).parent / "output_temp.pdf"
-
-                # Run wkhtmltopdf
-                cmd = [
-                    "wkhtmltopdf",
-                    "--page-width",
-                    f"{width}mm",
-                    "--page-height",
-                    f"{height}mm",
-                    "--margin-top",
-                    f"{m_top}mm",
-                    "--margin-right",
-                    f"{m_right}mm",
-                    "--margin-bottom",
-                    f"{m_bottom}mm",
-                    "--margin-left",
-                    f"{m_left}mm",
-                    html_file,
-                    str(temp_output),
-                ]
-
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise Exception(f"wkhtmltopdf failed: {result.stderr}")
-
-                # Run pdfcrop
-                crop_cmd = [
-                    "pdfcrop",
-                    "--margins",
-                    "0 0 0 0",
-                    str(temp_output),
-                    output_file,
-                ]
-
-                result = subprocess.run(crop_cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise Exception(f"pdfcrop failed: {result.stderr}")
-
-                # Clean up temp file
-                if temp_output.exists():
-                    temp_output.unlink()
-            else:
-                # Direct conversion without pdfcrop
-                cmd = [
-                    "wkhtmltopdf",
-                    "--page-width",
-                    f"{width}mm",
-                    "--page-height",
-                    f"{height}mm",
-                    "--margin-top",
-                    f"{m_top}mm",
-                    "--margin-right",
-                    f"{m_right}mm",
-                    "--margin-bottom",
-                    f"{m_bottom}mm",
-                    "--margin-left",
-                    f"{m_left}mm",
-                    html_file,
-                    output_file,
-                ]
-
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise Exception(f"wkhtmltopdf failed: {result.stderr}")
-
-            self.status_label.set_text(f"Success! Created: {Path(output_file).name}")
-            self.show_info("Success", f"PDF created successfully:\n{output_file}")
-
-        except FileNotFoundError:
-            self.status_label.set_text("Error: Tool not found")
-            self.show_error(
-                "Error", "wkhtmltopdf or pdfcrop not found. Please install them first."
+        if success:
+            self.status_label.setText(
+                f"Success! Created: {Path(self.output_entry.text()).name}"
             )
-        except Exception as e:
-            self.status_label.set_text("Error during conversion")
-            self.show_error("Error", str(e))
-        finally:
-            self.convert_btn.set_sensitive(True)
-            self.progress_bar.hide()
-
-        return False  # Don't repeat
+            self.show_info("Success", message)
+        else:
+            self.status_label.setText("Error during conversion")
+            self.show_error("Error", message)
 
 
 def main():
-    win = PDFConverterWindow()
-    win.connect("destroy", Gtk.main_quit)
-    win.show_all()
-    Gtk.main()
+    app = QApplication(sys.argv)
+    window = PDFConverterWindow()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
